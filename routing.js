@@ -1,7 +1,7 @@
 import { activeRecurring } from './service.js'
 
 /**
- * Per-schedule model routing for DeepSeek Harness 0.4.0-alpha.1 and alpha.2.
+ * Per-schedule model routing for DeepSeek Harness.
  *
  * DSH freezes an Agent step's model selection at the top of its first
  * `preStep` (`dsh-agent-loop/src/agent.ts:296`), before `agent/pre-step`
@@ -182,10 +182,10 @@ function isFreshEligibleSession(agent, currentMessageId, unopened = false) {
   return true
 }
 
-// On restart alpha.2 returns an unopened turn's original claim to the inbox.
+// Restart can restore the queued reminder before or after turn/start.
 // Never infer a recovery from turn/start alone: bind the queued identity to its receipt.
 function queuedReminder(agent) {
-  const pending = [...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])]
+  const pending = [...(agent?.inbox?.nextTurn ?? []), ...(agent?.inbox?.nextStep ?? [])]
   if (pending.length !== 1 || pending[0].source?.kind !== 'schedule' || !pending[0].id) return
   const framing = parseReminderFraming(pending[0])
   if (framing.kind === 'ok' && framing.ids.length === 1) return { messageId: pending[0].id, id: framing.ids[0] }
@@ -291,10 +291,9 @@ export function installRouting(ctx, { getRule, record } = {}) {
 
   async function preloadForAgent(agent) {
     if (disposed) return
-    const fresh = isFreshEligibleSession(agent)
-    const recovery = !fresh && isFreshEligibleSession(agent, undefined, true) ? queuedReminder(agent) : undefined
-    if (!fresh && !recovery) return
+    const recovery = queuedReminder(agent)
     const eligible = () => isFreshEligibleSession(agent, undefined, !!recovery)
+    if (!eligible()) return
     const failed = { targetKinds: new Map(), prepared: new Map(), failed: true, recovery }
     preloadByAgent.delete(agent)
     const schedule = getService(ctx, 'schedule')
@@ -325,9 +324,14 @@ export function installRouting(ctx, { getRule, record } = {}) {
       for (const entry of Array.isArray(entries) ? entries : []) {
         if (typeof entry?.id !== 'string' || entry.id === '') continue
         if (!activeRecurring(entry)) continue
-        if (recovery && (entry.id !== recovery.id || entry.lastDelivery?.messageId !== recovery.messageId
-          || entry.lastDelivery.targetSessionId !== agent.id)) continue
+        if (recovery && entry.id !== recovery.id) continue
         const kind = entry.target?.kind
+        if (recovery && kind === 'new' && (entry.lastDelivery?.messageId !== recovery.messageId
+          || entry.lastDelivery.targetSessionId !== agent.id)) {
+          preloadByAgent.set(agent, failed)
+          warn(ctx, 'cannot verify the delivery receipt for a recovered reminder')
+          return
+        }
         if (typeof kind === 'string') targetKinds.set(entry.id, kind)
       }
       const checks = { routes: new Map(), providers: new Map() }
@@ -418,7 +422,7 @@ export function installRouting(ctx, { getRule, record } = {}) {
     if (preload === undefined) return
     if (preload.failed === true) {
       const id = framing.ids.length === 1 ? framing.ids[0] : ''
-      rejectFirstStep(agent, message, id, { ...EMPTY_ROUTE })
+      rejectFirstStep(agent, message, recovery ? '' : id, { ...EMPTY_ROUTE })
       warn(ctx, 'rejected a schedule reminder because rule preload failed')
       return
     }
@@ -431,23 +435,39 @@ export function installRouting(ctx, { getRule, record } = {}) {
       return
     }
     const id = framing.ids[0]
-    const prepared = preload.prepared.get(id)
+    let prepared = preload.prepared.get(id)
     if (prepared === undefined) {
       rejectFirstStep(agent, message, id, { ...EMPTY_ROUTE })
       warn(ctx, 'rejected a new-session schedule because its rule was not resolved before step preparation')
       return
     }
-    if (prepared.status === 'none') {
+    const restoreDefault = !!recovery && prepared.status === 'none'
+    if (restoreDefault) {
+      // AgentModel.current() prefers the durable pending selection. Only the
+      // Agent options describe the fallback without that previous override.
+      try {
+        const { provider, model, reasoningEffort } = agent.options
+        prepared = normalizeRule({ provider, model, effort: reasoningEffort })
+      } catch {
+        rejectFirstStep(agent, message, id, prepared)
+        warn(ctx, 'cannot determine the host default for a recovered reminder')
+        return
+      }
+    } else if (prepared.status === 'none') {
       stateByAgent.set(agent, { handled: true })
       return
-    }
-    if (prepared.status !== 'applied') {
+    } else if (prepared.status !== 'applied') {
       rejectFirstStep(agent, message, id, prepared)
       return
     }
 
     try {
-      agent.model.select(toDshSelection(prepared))
+      const selection = toDshSelection(prepared)
+      const current = restoreDefault && agent.model.current()
+      if (!current || current.provider !== selection.provider || current.model !== selection.model
+        || current.reasoningEffort !== selection.reasoningEffort) {
+        agent.model.select(selection)
+      }
     } catch {
       rejectFirstStep(agent, message, id, prepared)
       warn(ctx, 'selecting the scheduled model failed')
@@ -456,6 +476,7 @@ export function installRouting(ctx, { getRule, record } = {}) {
     stateByAgent.set(agent, {
       handled: true,
       scheduleId: id,
+      restoreDefault,
       appliedRoute: {
         provider: prepared.provider,
         model: prepared.model,
@@ -486,7 +507,7 @@ export function installRouting(ctx, { getRule, record } = {}) {
       const matches = actual !== null && typeof actual === 'object'
         && actual.provider === expected.provider
         && actual.model === expected.model
-        && (expected.effort === '' || actual.reasoningEffort === expected.effort)
+        && ((!state.restoreDefault && expected.effort === '') || actual.reasoningEffort === (expected.effort || undefined))
       if (!matches) {
         if (!state.mismatchRecorded) {
           state.mismatchRecorded = true
@@ -499,7 +520,7 @@ export function installRouting(ctx, { getRule, record } = {}) {
       if (decision?.kind !== 'reject' && !state.appliedRecorded) {
         state.pendingVerify = false
         state.appliedRecorded = true
-        emitRecord(state.scheduleId, { ...expected, status: 'applied' })
+        if (!state.restoreDefault) emitRecord(state.scheduleId, { ...expected, status: 'applied' })
       }
       return decision
     }
