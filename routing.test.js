@@ -683,6 +683,58 @@ test('alpha.2 requeued unopened turns revalidate only the matching delivery rece
   }
 })
 
+for (const started of [false, true]) {
+  const phase = started ? 'after turn/start' : 'before turn/start'
+  const old = { provider: 'old', model: 'B', reasoningEffort: 'high' }
+  const message = makeReminder('recover')
+  const receipt = { targetSessionId: 'session-1', messageId: message.id }
+  async function recover({ lastDelivery = receipt, options = { provider: 'default', model: 'A' }, selectError } = {}) {
+    const events = [{ type: 'model/selection', data: old }]
+    if (started) events.push({ type: 'turn/start', data: { turn: 1 } })
+    const fixture = makeAgent({ events, pending: [message] })
+    const { agent } = fixture
+    agent.options = options
+    agent.model.select(old)
+    fixture.selections.length = 0
+    if (selectError) agent.model.select = () => { throw Error('append failed') }
+    const host = createHost({ entries: [{ ...task('recover'), lastDelivery }], getRule: async () => null })
+    await host.resolveAgent(agent.id, agent)
+    agent.inbox.nextTurn.shift()
+    await prepareAndInsert(host, fixture, message, { resolve: false })
+    return { ...fixture, host }
+  }
+
+  test(`recovery ${phase} replaces revoked B with host default A`, async () => {
+    for (const reasoningEffort of [undefined, 'low']) {
+      const options = { provider: 'default', model: 'A', ...(reasoningEffort ? { reasoningEffort } : {}) }
+      const { agent, host } = await recover({ options })
+      assert.deepEqual(host.ruleCalls, ['recover'])
+      assert.deepEqual(agent.model.current(), options)
+      assert.equal((await host.preStep(agent, [message])).kind, 'enter')
+      assert.deepEqual(host.recordCalls, [])
+    }
+  })
+
+  test(`recovery ${phase} rejects unavailable or substituted defaults`, async () => {
+    for (const config of [{ options: {} }, { selectError: true }, { frozen: old },
+      { frozen: { provider: 'default', model: 'A', reasoningEffort: 'high' } }]) {
+      const { agent, host } = await recover(config)
+      assert.equal((await host.preStep(agent, [message], { modelSelection: config.frozen })).kind, 'reject')
+      assert.equal(host.recordCalls[0][1].status, 'rejected')
+    }
+  })
+
+  test(`recovery ${phase} does not route a mismatched receipt`, async () => {
+    for (const lastDelivery of [{ ...receipt, targetSessionId: 'other' }, { ...receipt, messageId: 'other' }]) {
+      const { agent, host, selections } = await recover({ lastDelivery })
+      assert.deepEqual(host.ruleCalls, [])
+      assert.deepEqual(selections, [])
+      assert.equal((await host.preStep(agent, [message])).kind, 'reject')
+      assert.deepEqual(host.recordCalls, [])
+    }
+  })
+}
+
 test('each delivery resolves a fresh rule and concurrent deliveries stay isolated', async () => {
   const firstRule = Promise.withResolvers()
   const host = createHost({
