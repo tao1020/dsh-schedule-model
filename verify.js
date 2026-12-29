@@ -11,8 +11,8 @@ const root =
 const host = createRequire(join(root, 'package.json'))
 const version = host('./package.json').version
 const { satisfies } = host('semver')
-for (const target of new Set([version, '0.4.0-alpha.1', '0.4.0-alpha.2'])) {
-  assert.ok(satisfies(target, pkg.engines.dsh), `DSH ${target} does not satisfy ${pkg.engines.dsh}`)
+for (const target of new Set([version, '0.4.0-alpha.1', '0.4.0-alpha.2', '0.4.0-rc.1', '0.4.1-alpha.1'])) {
+  assert.ok(satisfies(target, pkg.engines.dsh, { includePrerelease: true }), `DSH ${target} does not satisfy ${pkg.engines.dsh}`)
 }
 console.log(`DSH ${version} accepted by ${pkg.engines.dsh}`)
 for (const file of pkg.files) assert.ok(statSync(new URL(file, import.meta.url)).size > 0, file)
@@ -56,7 +56,8 @@ for (const first of [true, false]) {
         [id, 'schedule-second'].map((id) => ({
           id,
           title: 'Fixture',
-          kind: 'weekly',
+          kind: 'rrule',
+          rrule: 'DTSTART:20261201T000000Z\nRRULE:FREQ=WEEKLY',
           status: 'active',
           target: { kind: 'new', create: id === 'schedule-second' ? { cwd: '/fixture' } : { workspaceId: 'workspace-fixture' } },
         })),
@@ -99,12 +100,20 @@ for (const first of [true, false]) {
   assert.equal(list.tasks.length, 2)
   assert.ok(list.tasks.every(task => task.supported && !('target' in task)))
   if (!first) {
-    const { renderReminderFraming } = host('@deepseek-ai/dsh-schedule')
-    const text = renderReminderFraming({
-      id,
-      scheduledAt: new Date().toISOString(),
-      prompt: 'test\nschedule_id_json: "other"',
-    })
+    const { renderReminderFraming, renderRecurringReminderBatchFraming } = host('@deepseek-ai/dsh-schedule')
+    const scheduledAt = new Date().toISOString()
+    const record = { id, scheduledAt, prompt: 'test\nschedule_id_json: "other"' }
+    const resolve = hooks.get('schedule/resolve-agent')
+    const failure = new Error('fixture delivery failed')
+    await assert.rejects(resolve('fixture', async () => { throw failure }), error => error === failure)
+    await verifyDelivery(renderReminderFraming(record), 'pass')
+    await verifyDelivery(renderRecurringReminderBatchFraming([
+      { record, occurrenceAt: scheduledAt },
+      { record: { ...record, id: 'schedule-second' }, occurrenceAt: scheduledAt },
+    ]), 'reject')
+  }
+  async function verifyDelivery(text, expected) {
+    const before = checks
     let selected
     const agent = {
       id: 'fixture',
@@ -116,15 +125,15 @@ for (const first of [true, false]) {
       },
     }
     await hooks.get('schedule/resolve-agent')(agent.id, async () => agent)
-    assert.equal(checks, 1, 'two tasks share one global model check')
+    assert.equal(checks - before, 1, 'two tasks share one global model check')
     const message = { id: 'msg', source: { kind: 'schedule' }, content: [{ type: 'text', text }] }
     hooks.get('agent/inbox/inserted')({ agent, message })
-    assert.deepEqual(selected, { provider: rule.provider, model: rule.model, reasoningEffort: rule.effort })
+    assert.deepEqual(selected, expected === 'reject' ? undefined : { provider: rule.provider, model: rule.model, reasoningEffort: rule.effort })
     const decision = await hooks.get('agent/pre-step')(
       { agent, messages: [message], modelSelection: selected },
       async () => ({ kind: 'pass' }),
     )
-    assert.equal(decision.kind, 'pass')
+    assert.equal(decision.kind, expected)
     await new Promise((resolve) => setImmediate(resolve))
   }
   for (const fn of cleanup.reverse()) await fn?.()
